@@ -87,6 +87,28 @@ impl MifFile {
         let table_offset = read_u32(data, 0x10)? as usize;
         let section_count = read_u32(data, 0x14)? as usize;
 
+        // Check before reserving: a crafted header with a huge `section_count` must not
+        // trigger a multi-gigabyte allocation before we verify the table fits in `data`.
+        let table_bytes = section_count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(MifError::Truncated {
+                needed: usize::MAX,
+                len: data.len(),
+            })?;
+        let table_end = table_offset
+            .checked_add(table_bytes)
+            .ok_or(MifError::Truncated {
+                needed: usize::MAX,
+                len: data.len(),
+            })?;
+        if table_end > data.len() {
+            return Err(MifError::Truncated {
+                needed: table_end,
+                len: data.len(),
+            });
+        }
+
         // The table holds n+1 offsets: the extra one closes the last section.
         let mut bounds = Vec::with_capacity(section_count + 1);
         for i in 0..=section_count {
@@ -121,10 +143,11 @@ impl MifFile {
             .iter()
             .filter(|&&(_, len)| len == CLASS_RECORD_LEN)
             .filter_map(|&(offset, _)| {
-                let clsid = read_u32(data, offset as usize).ok()?;
+                let offset = offset as usize;
+                let clsid = read_u32(data, offset).ok()?;
                 // The record ends in zero, and the real files have an 8-byte one that is
                 // **entirely** zeroed — rejecting both is what keeps a `0x0` out of the list.
-                let rest = read_u32(data, offset as usize + 4).ok()?;
+                let rest = read_u32(data, offset.checked_add(4)?).ok()?;
                 (clsid != 0 && rest == 0).then_some(clsid)
             })
             .collect();
@@ -145,7 +168,9 @@ impl MifFile {
         self.sections
             .iter()
             .filter_map(|&(offset, len)| {
-                let section = data.get(offset as usize..(offset + len) as usize)?;
+                let start = offset as usize;
+                let end = start.checked_add(len as usize)?;
+                let section = data.get(start..end)?;
                 let header = u16::from_le_bytes([*section.first()?, *section.get(1)?]) as usize;
                 let mime = section.get(2..header)?.split(|&b| b == 0).next()?;
                 mime.starts_with(b"image/")
@@ -386,5 +411,19 @@ mod tests {
             MifFile::parse(&data[..0x30]),
             Err(MifError::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_absurd_section_count_without_allocating() {
+        for count in [0xffff_fffeu32, u32::MAX] {
+            let mut data = vec![0u8; 0x20];
+            data[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+            data[0x10..0x14].copy_from_slice(&0x20u32.to_le_bytes());
+            data[0x14..0x18].copy_from_slice(&count.to_le_bytes());
+            assert!(matches!(
+                MifFile::parse(&data),
+                Err(MifError::Truncated { .. })
+            ));
+        }
     }
 }

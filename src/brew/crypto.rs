@@ -42,6 +42,10 @@ fn multiply(a: u8, b: u8) -> u8 {
 }
 
 /// AES-128 block cipher, with the round keys already expanded.
+///
+/// **Emulation note:** this table-based implementation is intended for emulating BREW's
+/// `AEECLSID_BlockAES128` inside guest software. It is **not** constant-time and does not zeroize
+/// key material on drop, so it should not be used to protect host secrets.
 #[derive(Debug, Clone)]
 pub struct Aes128 {
     round_keys: [[u8; 16]; 11],
@@ -74,7 +78,7 @@ impl Aes128 {
     /// Encrypts a 16-byte block in place.
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[0]);
-        for round in 1..11 {
+        for (round, round_key) in self.round_keys.iter().enumerate().skip(1) {
             for byte in block.iter_mut() {
                 *byte = SBOX[*byte as usize];
             }
@@ -82,7 +86,7 @@ impl Aes128 {
             if round != 10 {
                 mix_columns(block);
             }
-            add_round_key(block, &self.round_keys[round]);
+            add_round_key(block, round_key);
         }
     }
 }
@@ -252,14 +256,25 @@ impl Md5 {
         ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32
     }
 
-    pub fn update(&mut self, data: &[u8]) {
-        self.length += data.len() as u64;
-        self.buffer.extend_from_slice(data);
-        while self.buffer.len() >= 64 {
-            let block: [u8; 64] = self.buffer[..64].try_into().expect("64 bytes");
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        if !self.buffer.is_empty() {
+            let need = 64 - self.buffer.len();
+            if data.len() < need {
+                self.buffer.extend_from_slice(data);
+                return;
+            }
+            self.buffer.extend_from_slice(&data[..need]);
+            let block: [u8; 64] = self.buffer.as_slice().try_into().expect("64 bytes");
             self.compress(&block);
-            self.buffer.drain(..64);
+            self.buffer.clear();
+            data = &data[need..];
         }
+        let (chunks, remainder) = data.as_chunks::<64>();
+        for block in chunks {
+            self.compress(block);
+        }
+        self.buffer.extend_from_slice(remainder);
     }
 
     /// Finalizes the digest. Consumes the state because a finalized MD5 takes nothing more.
@@ -376,5 +391,13 @@ mod md5_tests {
         let b: String = h.finish().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(a, b);
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn update_does_not_panic_when_restored_length_wraps() {
+        let mut h = Md5::new();
+        h.restore_state([0, 1, 2, 3], b"abc", u64::MAX - 2).unwrap();
+        h.update(&[b'x'; 200]);
+        let _ = h.finish();
     }
 }

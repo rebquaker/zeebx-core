@@ -167,8 +167,23 @@ impl Vfs {
     ///
     /// It does not go through the module's path: it is device state, so it survives a new
     /// extraction of the ZIP and never modifies the original package.
+    ///
+    /// Returns `None` if `app` or `name` is empty, contains separators, `..`, `:`, or NUL.
+    pub fn try_profile_file(&self, app: &str, name: &str) -> Option<PathBuf> {
+        if !is_single_component(app) || !is_single_component(name) {
+            return None;
+        }
+        let path = self.device.join(app).join(name);
+        in_layer(&self.device, path)
+    }
+
+    /// State file created by the host for a console application.
+    ///
+    /// Panics if `app` or `name` is not a plain single path component (use
+    /// [`Vfs::try_profile_file`] for fallible validation of untrusted names).
     pub fn profile_file(&self, app: &str, name: &str) -> PathBuf {
-        self.device.join(app).join(name)
+        self.try_profile_file(app, name)
+            .expect("profile_file requires plain component names without separators or traversal")
     }
 
     fn saves_dir(&self) -> PathBuf {
@@ -362,7 +377,12 @@ impl Vfs {
 
     /// Whether the host path is in the writable layer.
     pub fn is_writable_path(&self, path: &Path) -> bool {
-        path.starts_with(self.saves_dir()) || path.starts_with(&self.device)
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return false;
+        }
+        let saves = self.saves_dir();
+        (path.starts_with(&saves) && no_symlink(&saves, path))
+            || (path.starts_with(&self.device) && no_symlink(&self.device, path))
     }
 
     /// Whether a host path is within what this game can reach.
@@ -385,6 +405,15 @@ impl Vfs {
             .flatten()
             .any(|root| path.starts_with(&root) && no_symlink(&root, path))
     }
+}
+
+/// Whether `name` is a single normal path component without separators, `..`, `:`, or NUL.
+fn is_single_component(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// `root` followed by the components of a virtual path.
@@ -607,6 +636,26 @@ mod tests {
         assert!(!vfs.contains_host(Path::new("/etc/passwd")));
         assert!(!vfs.contains_host(Path::new("/cache/outro/mod/1/x")));
         assert!(!vfs.contains_host(Path::new("/perfil/saves/mod/../../segredo")));
+    }
+
+    #[test]
+    fn profile_file_and_is_writable_path_reject_traversal() {
+        let mut vfs = Vfs::new("/cache/abc/mod/274802");
+        vfs.set_device_root("/perfil/aparelho");
+        vfs.set_save_root("/perfil/saves/mod");
+
+        assert_eq!(
+            vfs.try_profile_file("zwheel", "tt_prefs.db"),
+            Some(PathBuf::from("/perfil/aparelho/zwheel/tt_prefs.db"))
+        );
+        assert_eq!(vfs.try_profile_file("../escape", "a.db"), None);
+        assert_eq!(vfs.try_profile_file("zwheel", "/etc/passwd"), None);
+        assert_eq!(vfs.try_profile_file("zwheel", "a\\b"), None);
+        assert_eq!(vfs.try_profile_file("", "a.db"), None);
+
+        assert!(vfs.is_writable_path(Path::new("/perfil/saves/mod/274802/save.dat")));
+        assert!(!vfs.is_writable_path(Path::new("/perfil/saves/mod/../../etc/passwd")));
+        assert!(!vfs.is_writable_path(Path::new("/perfil/aparelho/../segredo")));
     }
 }
 

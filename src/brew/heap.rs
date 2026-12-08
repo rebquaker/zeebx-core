@@ -27,9 +27,11 @@ pub struct Heap {
 
 impl Heap {
     pub fn new(base: u32, size: usize) -> Self {
+        let size = u32::try_from(size).expect("heap size fits in u32");
+        let end = base.checked_add(size).expect("heap range overflows u32");
         Self {
             base,
-            end: base + size as u32,
+            end,
             next: base,
             free_list: BTreeMap::new(),
             live: HashMap::new(),
@@ -49,7 +51,7 @@ impl Heap {
     }
 
     pub fn alloc(&mut self, size: u32) -> Option<u32> {
-        let total = size.max(1).div_ceil(ALIGN) * ALIGN;
+        let total = size.max(1).checked_next_multiple_of(ALIGN)?;
 
         // First fit among the free blocks.
         if let Some((&addr, &len)) = self.free_list.iter().find(|&(_, &len)| len >= total) {
@@ -83,7 +85,11 @@ impl Heap {
     pub fn block_containing(&self, addr: u32) -> Option<(u32, u32)> {
         self.live
             .iter()
-            .find(|&(&start, &size)| (start..start + size).contains(&addr))
+            .find(|&(&start, &size)| {
+                start
+                    .checked_add(size)
+                    .is_some_and(|end| (start..end).contains(&addr))
+            })
             .map(|(&start, &size)| (start, size))
     }
 
@@ -97,10 +103,10 @@ impl Heap {
     /// pointer and dies calling a method at zero.
     pub fn free(&mut self, ptr: u32) -> Option<u32> {
         let size = self.live.remove(&ptr)?;
-        let (mut start, mut end) = (ptr, ptr + size);
+        let (mut start, mut end) = (ptr, ptr.checked_add(size)?);
         // The neighbor below, if it ends exactly where this one starts.
         if let Some((&before, &len)) = self.free_list.range(..start).next_back()
-            && before + len == start
+            && before.checked_add(len) == Some(start)
         {
             self.free_list.remove(&before);
             start = before;
@@ -108,7 +114,7 @@ impl Heap {
         // And the one above, if it starts exactly where this one ends.
         if let Some(&len) = self.free_list.get(&end) {
             self.free_list.remove(&end);
-            end += len;
+            end = end.saturating_add(len);
         }
         // A block that touches the top needs no list: `next` moves back and it becomes fresh
         // space again, of whatever size is asked for later.
@@ -125,8 +131,13 @@ impl Heap {
     /// It is not `next - base`: what is in the free list has already come back, and counting it
     /// would make `GetRAMFree` lie to whoever asks before allocating.
     pub fn used(&self) -> u32 {
-        let free_slots: u32 = self.free_list.values().sum();
-        (self.next - self.base).saturating_sub(free_slots)
+        let free_slots = self
+            .free_list
+            .values()
+            .fold(0u32, |acc, &v| acc.saturating_add(v));
+        self.next
+            .saturating_sub(self.base)
+            .saturating_sub(free_slots)
     }
 
     /// **The largest block a single allocation can get**, and not the sum of what is left.
@@ -155,14 +166,17 @@ impl Heap {
     /// heap filled up" from "the heap fell to pieces" — the two symptoms the game reports as being
     /// out of memory.
     pub fn snapshot(&self) -> Snapshot {
-        let in_list: u32 = self.free_list.values().sum();
+        let in_list = self
+            .free_list
+            .values()
+            .fold(0u32, |acc, &v| acc.saturating_add(v));
         Snapshot {
             holes: self.free_list.len(),
             largest_hole: self.largest_block(),
-            free: in_list + self.end.saturating_sub(self.next),
+            free: in_list.saturating_add(self.end.saturating_sub(self.next)),
             used: self.used(),
             live: self.live.len(),
-            cap: self.end - self.base,
+            cap: self.end.saturating_sub(self.base),
         }
     }
 }
@@ -228,13 +242,53 @@ impl Heap {
                 self.base, self.end) });
         }
         let next = origin.u32(&format!("{prefix}.next"))?;
-        let free_slots = origin.pairs(&format!("{prefix}.free_list"))?;
-        let live = origin.pairs(&format!("{prefix}.live"))?;
-        if let Some((address, _)) = live.iter().find(|(a, _)| free_slots.iter().any(|(f, _)| f == a)) {
+        if next < self.base || next > self.end {
             return Err(Error::Section {
                 name: prefix.to_string(),
-                reason: format!("address {address:#010x} appears both free and in use"),
+                reason: format!(
+                    "bump pointer {next:#010x} is outside {:#010x}..={:#010x}",
+                    self.base, self.end
+                ),
             });
+        }
+        let free_slots = origin.pairs(&format!("{prefix}.free_list"))?;
+        let live = origin.pairs(&format!("{prefix}.live"))?;
+        let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(free_slots.len() + live.len());
+        for &(addr, len) in free_slots.iter().chain(live.iter()) {
+            if len == 0 {
+                return Err(Error::Section {
+                    name: prefix.to_string(),
+                    reason: format!("block at {addr:#010x} has zero length"),
+                });
+            }
+            let Some(block_end) = addr.checked_add(len) else {
+                return Err(Error::Section {
+                    name: prefix.to_string(),
+                    reason: format!("block {addr:#010x}+{len} overflows u32"),
+                });
+            };
+            if addr < self.base || block_end > next {
+                return Err(Error::Section {
+                    name: prefix.to_string(),
+                    reason: format!(
+                        "block {addr:#010x}..{block_end:#010x} is outside {:#010x}..={next:#010x}",
+                        self.base
+                    ),
+                });
+            }
+            intervals.push((addr, block_end));
+        }
+        intervals.sort_unstable();
+        for pair in intervals.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(Error::Section {
+                    name: prefix.to_string(),
+                    reason: format!(
+                        "blocks {:#010x}..{:#010x} and {:#010x}..{:#010x} overlap",
+                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                    ),
+                });
+            }
         }
         self.next = next;
         self.free_list = free_slots.into_iter().collect();
@@ -514,5 +568,37 @@ mod tests {
         assert!(heap.alloc(8).is_some());
         assert!(heap.alloc(8).is_some());
         assert_eq!(heap.alloc(8), None);
+    }
+
+    #[test]
+    fn refuses_sizes_near_u32_max_without_overflow() {
+        let mut heap = Heap::new(0x1000, 0x1000);
+        for size in [u32::MAX - 7, u32::MAX - 3, u32::MAX] {
+            assert_eq!(heap.alloc(size), None);
+        }
+        assert_eq!(heap.used(), 0);
+    }
+
+    #[test]
+    fn rejects_tampered_heap_save_states() {
+        use crate::save_state::{Reader, Saveable, Sections};
+
+        let mut heap = Heap::new(0x2000_0000, 4096);
+        let mut sections = Sections::create();
+        heap.save(&mut sections);
+        // `next` below `base`
+        sections.swap("heap.next", 0x1000_0000u32.to_le_bytes().to_vec());
+        let file = sections.close();
+        let reader = Reader::open(&file).unwrap();
+        assert!(heap.restore(&reader).is_err());
+
+        // Overlapping live blocks
+        let mut sections = Sections::create();
+        heap.save(&mut sections);
+        sections.swap("heap.next", 0x2000_0200u32.to_le_bytes().to_vec());
+        sections.put_map("heap.live", [(0x2000_0000, 0x80), (0x2000_0040, 0x80)]);
+        let file = sections.close();
+        let reader = Reader::open(&file).unwrap();
+        assert!(heap.restore(&reader).is_err());
     }
 }

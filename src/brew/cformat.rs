@@ -62,6 +62,11 @@ impl Spec {
     }
 }
 
+/// Upper bounds on guest-supplied formatting dimensions to prevent OOM DoS on the host.
+const MAX_WIDTH: usize = 4096;
+const MAX_PRECISION: usize = 4096;
+const MAX_OUTPUT_LEN: usize = 65_536;
+
 /// Applies `fmt`, consuming arguments from `args`.
 pub fn format(fmt: &str, args: &mut impl ArgSource) -> String {
     format_with(fmt, args, false)
@@ -80,6 +85,9 @@ fn format_with(fmt: &str, args: &mut impl ArgSource, wide: bool) -> String {
     let mut chars = fmt.chars().peekable();
 
     while let Some(c) = chars.next() {
+        if out.len() >= MAX_OUTPUT_LEN {
+            break;
+        }
         if c != '%' {
             out.push(c);
             continue;
@@ -108,13 +116,17 @@ fn format_with(fmt: &str, args: &mut impl ArgSource, wide: bool) -> String {
             chars.next();
             let value = args.next_word() as i32;
             f.left |= value < 0;
-            f.width = value.unsigned_abs() as usize;
+            f.width = (value.unsigned_abs() as usize).min(MAX_WIDTH);
         } else {
             while let Some(&next) = chars.peek() {
                 let Some(digit) = next.to_digit(10) else {
                     break;
                 };
-                f.width = f.width * 10 + digit as usize;
+                f.width = f
+                    .width
+                    .saturating_mul(10)
+                    .saturating_add(digit as usize)
+                    .min(MAX_WIDTH);
                 spec.push(next);
                 chars.next();
             }
@@ -125,14 +137,17 @@ fn format_with(fmt: &str, args: &mut impl ArgSource, wide: bool) -> String {
             if chars.peek() == Some(&'*') {
                 spec.push('*');
                 chars.next();
-                f.precision = Some((args.next_word() as i32).max(0) as usize);
+                f.precision = Some(((args.next_word() as i32).max(0) as usize).min(MAX_PRECISION));
             } else {
                 let mut value = 0usize;
                 while let Some(&next) = chars.peek() {
                     let Some(digit) = next.to_digit(10) else {
                         break;
                     };
-                    value = value * 10 + digit as usize;
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(digit as usize)
+                        .min(MAX_PRECISION);
                     spec.push(next);
                     chars.next();
                 }
@@ -346,4 +361,14 @@ mod tests {
         assert_eq!(format_wide("[%S]", &mut args), "[MARCUS]");
     }
 
+    #[test]
+    fn clamps_huge_width_and_precision_without_overflow_or_oom() {
+        let mut args = fake(&[1, 2, 3], &[]);
+        let out = format("%999999999999999999999999999d %.2147483647d", &mut args);
+        assert!(out.len() <= MAX_WIDTH * 2 + 16);
+
+        let mut args = fake(&[i32::MAX as u32, 7, i32::MIN as u32, 9], &[]);
+        let out = format("%*d %*d", &mut args);
+        assert!(out.len() <= MAX_WIDTH * 2 + 16);
+    }
 }
