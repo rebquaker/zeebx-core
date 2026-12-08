@@ -14,8 +14,12 @@ use crate::brew::aee::Interface;
 /// of public fields the game reads directly — hence the slack.
 const OBJECT_STRIDE: u32 = 64;
 
+/// Maximum number of untracked (foreign) reference-count entries kept in [`ObjectStore::refs`].
+const MAX_FOREIGN_REFS: usize = 65_536;
+
 #[derive(Debug)]
 pub struct ObjectStore {
+    base: u32,
     end: u32,
     next: u32,
     /// Addresses that have already been released and can be reused.
@@ -45,8 +49,11 @@ impl ObjectStore {
     }
 
     pub fn new(base: u32, size: usize) -> Self {
+        let size = u32::try_from(size).expect("object store size fits in u32");
+        let end = base.checked_add(size).expect("object store range overflows u32");
         Self {
-            end: base + size as u32,
+            base,
+            end,
             next: base,
             free_slots: Vec::new(),
             kinds: HashMap::new(),
@@ -97,11 +104,18 @@ impl ObjectStore {
     /// the `IGraphics` the Z-Wheel creates to draw the launch notice was born on top of a bitmap:
     /// its `SetDestination` landed on the `IBitmap`, and the chosen game never opened.
     pub fn add_ref(&mut self, addr: u32) -> u32 {
-        if !self.refs.contains_key(&addr) && self.free_slots.contains(&addr) {
-            return 0;
+        if !self.refs.contains_key(&addr) {
+            if self.free_slots.contains(&addr) {
+                return 0;
+            }
+            if !self.kinds.contains_key(&addr)
+                && self.refs.len().saturating_sub(self.kinds.len()) >= MAX_FOREIGN_REFS
+            {
+                return 0;
+            }
         }
         let count = self.refs.entry(addr).or_insert(0);
-        *count += 1;
+        *count = count.saturating_add(1);
         *count
     }
 
@@ -187,9 +201,41 @@ impl crate::save_state::Saveable for ObjectStore {
             });
         }
         let next = origin.u32("objects.next")?;
+        if next < self.base || next > self.end || !(next - self.base).is_multiple_of(OBJECT_STRIDE)
+        {
+            return Err(Error::Section {
+                name: "objects".to_string(),
+                reason: format!(
+                    "next address {next:#010x} is outside or unaligned for {:#010x}..={:#010x}",
+                    self.base, self.end
+                ),
+            });
+        }
         let free_slots = origin.u32s("objects.livres")?;
         let raw_kinds = origin.pairs("objects.kinds")?;
         let refs = origin.pairs("objects.refs")?;
+
+        let mut seen_free = std::collections::HashSet::with_capacity(free_slots.len());
+        for &slot in &free_slots {
+            if slot < self.base
+                || slot >= next
+                || !(slot - self.base).is_multiple_of(OBJECT_STRIDE)
+            {
+                return Err(Error::Section {
+                    name: "objects.livres".to_string(),
+                    reason: format!(
+                        "free slot {slot:#010x} is outside or unaligned for {:#010x}..{next:#010x}",
+                        self.base
+                    ),
+                });
+            }
+            if !seen_free.insert(slot) {
+                return Err(Error::Section {
+                    name: "objects.livres".to_string(),
+                    reason: format!("free slot {slot:#010x} appears more than once"),
+                });
+            }
+        }
 
         let mut kinds = std::collections::HashMap::new();
         for (address, code) in raw_kinds {
@@ -199,15 +245,19 @@ impl crate::save_state::Saveable for ObjectStore {
             })?;
             kinds.insert(address, iface);
         }
-        if let Some((address, _)) = kinds
-            .keys()
-            .find(|a| free_slots.contains(a))
-            .map(|a| (*a, 0))
-        {
+        if let Some(&address) = kinds.keys().find(|a| seen_free.contains(a)) {
             return Err(Error::Section {
                 name: "objects".to_string(),
                 reason: format!("object {address:#010x} appears both released and live"),
             });
+        }
+        for &(address, count) in &refs {
+            if count == 0 {
+                return Err(Error::Section {
+                    name: "objects.refs".to_string(),
+                    reason: format!("object {address:#010x} has zero reference count"),
+                });
+            }
         }
 
         self.next = next;
@@ -371,5 +421,36 @@ mod tests {
         let mut store = ObjectStore::new(0x3000_0000, OBJECT_STRIDE as usize);
         assert!(store.create(Interface::Display).is_some());
         assert!(store.create(Interface::Display).is_none());
+    }
+
+    #[test]
+    fn rejects_tampered_object_store_save_states() {
+        use crate::save_state::{Reader, Saveable, Sections};
+
+        let mut store = ObjectStore::new(0x3000_0000, 0x1000);
+        let mut sections = Sections::create();
+        store.save(&mut sections);
+        // `next` outside region
+        sections.swap("objects.next", 0x3000_2000u32.to_le_bytes().to_vec());
+        let file = sections.close();
+        let reader = Reader::open(&file).unwrap();
+        assert!(store.restore(&reader).is_err());
+
+        // Duplicate free slot
+        let mut sections = Sections::create();
+        store.save(&mut sections);
+        sections.swap("objects.next", 0x3000_0080u32.to_le_bytes().to_vec());
+        sections.put_u32s("objects.livres", [0x3000_0000, 0x3000_0000]);
+        let file = sections.close();
+        let reader = Reader::open(&file).unwrap();
+        assert!(store.restore(&reader).is_err());
+    }
+
+    #[test]
+    fn add_ref_saturates_at_u32_max() {
+        let mut store = ObjectStore::new(0x3000_0000, 0x1000);
+        let obj = store.create(Interface::Display).unwrap();
+        store.refs.insert(obj, u32::MAX);
+        assert_eq!(store.add_ref(obj), u32::MAX);
     }
 }

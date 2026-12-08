@@ -20,4 +20,4 @@ sql = ["dep:rusqlite"]
 
 [dependencies]
 crc32fast = "1"
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"], optional = true }

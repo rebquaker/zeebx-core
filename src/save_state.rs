@@ -164,7 +164,7 @@ impl<'a> Reader<'a> {
         let available = file.len() - HEADER;
         if available < promised {
             return Err(Error::Truncated {
-                expected: HEADER + promised,
+                expected: HEADER.saturating_add(promised),
                 found: file.len(),
             });
         }
@@ -182,16 +182,27 @@ impl<'a> Reader<'a> {
         while position < content.len() {
             let name_len = content[position] as usize;
             position += 1;
-            if position + name_len > content.len() {
+            let Some(name_end) = position.checked_add(name_len) else {
+                return Err(Error::Section {
+                    name: "?".to_string(),
+                    reason: "the section header runs past the end of the file".to_string(),
+                });
+            };
+            if name_end > content.len() {
                 return Err(Error::Section {
                     name: "?".to_string(),
                     reason: "the section header runs past the end of the file".to_string(),
                 });
             }
-            let name = String::from_utf8_lossy(&content[position..position + name_len])
-                .into_owned();
-            position += name_len;
-            if position + 4 > content.len() {
+            let name = String::from_utf8_lossy(&content[position..name_end]).into_owned();
+            position = name_end;
+            let Some(len_end) = position.checked_add(4) else {
+                return Err(Error::Section {
+                    name,
+                    reason: "the data length is missing".to_string(),
+                });
+            };
+            if len_end > content.len() {
                 return Err(Error::Section {
                     name,
                     reason: "the data length is missing".to_string(),
@@ -203,8 +214,17 @@ impl<'a> Reader<'a> {
                 content[position + 2],
                 content[position + 3],
             ]) as usize;
-            position += 4;
-            if position + size > content.len() {
+            position = len_end;
+            let Some(data_end) = position.checked_add(size) else {
+                return Err(Error::Section {
+                    name,
+                    reason: format!(
+                        "claims {size} bytes and {} remain",
+                        content.len() - position
+                    ),
+                });
+            };
+            if data_end > content.len() {
                 return Err(Error::Section {
                     name,
                     reason: format!(
@@ -213,8 +233,8 @@ impl<'a> Reader<'a> {
                     ),
                 });
             }
-            sections.insert(name, position..position + size);
-            position += size;
+            sections.insert(name, position..data_end);
+            position = data_end;
         }
         Ok(Self {
             data: content,
@@ -433,7 +453,10 @@ impl Reader<'_> {
         let mut position = 4usize;
         let mut texts = Vec::with_capacity(count);
         for _ in 0..count {
-            if bytes.len() < position + 4 {
+            let Some(len_end) = position.checked_add(4) else {
+                return Err(malformed(format!("the text length at {position} is missing")));
+            };
+            if bytes.len() < len_end {
                 return Err(malformed(format!("the text length at {position} is missing")));
             }
             let size = u32::from_le_bytes([
@@ -442,19 +465,25 @@ impl Reader<'_> {
                 bytes[position + 2],
                 bytes[position + 3],
             ]) as usize;
-            position += 4;
-            if bytes.len() < position + size {
+            position = len_end;
+            let Some(text_end) = position.checked_add(size) else {
+                return Err(malformed(format!(
+                    "the text at {position} claims {size} bytes and {} remain",
+                    bytes.len() - position
+                )));
+            };
+            if bytes.len() < text_end {
                 return Err(malformed(format!(
                     "the text at {position} claims {size} bytes and {} remain",
                     bytes.len() - position
                 )));
             }
             texts.push(
-                String::from_utf8(bytes[position..position + size].to_vec()).map_err(|error| {
+                String::from_utf8(bytes[position..text_end].to_vec()).map_err(|error| {
                     malformed(format!("one of the texts is not UTF-8: {error}"))
                 })?,
             );
-            position += size;
+            position = text_end;
         }
         Ok(texts)
     }
@@ -493,7 +522,12 @@ impl Reader<'_> {
         let mut position = 8usize;
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
-            let needed = position + key_ids * 4 + 4;
+            let Some(needed) = position.checked_add(key_ids * 4 + 4) else {
+                return Err(malformed(format!(
+                    "the item at {position} runs past the end ({} bytes)",
+                    bytes.len()
+                )));
+            };
             if bytes.len() < needed {
                 return Err(malformed(format!(
                     "the item at {position} runs past the end ({} bytes)",
@@ -517,14 +551,20 @@ impl Reader<'_> {
                 bytes[position + 3],
             ]) as usize;
             position += 4;
-            if bytes.len() < position + size {
+            let Some(data_end) = position.checked_add(size) else {
+                return Err(malformed(format!(
+                    "the item {key_id:?} claims {size} bytes and {} remain",
+                    bytes.len() - position
+                )));
+            };
+            if bytes.len() < data_end {
                 return Err(malformed(format!(
                     "the item {key_id:?} claims {size} bytes and {} remain",
                     bytes.len() - position
                 )));
             }
-            items.push((key_id, bytes[position..position + size].to_vec()));
-            position += size;
+            items.push((key_id, bytes[position..data_end].to_vec()));
+            position = data_end;
         }
         Ok(items)
     }
@@ -545,7 +585,16 @@ impl Reader<'_> {
             });
         }
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if bytes.len() < 4 + count {
+        let Some(end) = 4usize.checked_add(count) else {
+            return Err(Error::Section {
+                name: name.to_string(),
+                reason: format!(
+                    "claims {count} bytes of text and {} remain",
+                    bytes.len() - 4
+                ),
+            });
+        };
+        if bytes.len() < end {
             return Err(Error::Section {
                 name: name.to_string(),
                 reason: format!(
@@ -554,7 +603,7 @@ impl Reader<'_> {
                 ),
             });
         }
-        String::from_utf8(bytes[4..4 + count].to_vec()).map_err(|error| Error::Section {
+        String::from_utf8(bytes[4..end].to_vec()).map_err(|error| Error::Section {
             name: name.to_string(),
             reason: format!("the text is not UTF-8: {error}"),
         })
@@ -642,7 +691,12 @@ impl Reader<'_> {
             });
         }
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        let expected = 4 + count * 4;
+        let Some(expected) = count.checked_mul(4).and_then(|n| n.checked_add(4)) else {
+            return Err(Error::Section {
+                name: name.to_string(),
+                reason: format!("claims {count} values and has {} bytes", bytes.len()),
+            });
+        };
         if bytes.len() < expected {
             return Err(Error::Section {
                 name: name.to_string(),

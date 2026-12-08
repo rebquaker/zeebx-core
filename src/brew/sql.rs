@@ -93,6 +93,8 @@ pub struct Database {
     /// Without the path loading would be impossible, and the alternative would be writing the
     /// whole database into the save state, duplicating what is already on disk.
     path: std::path::PathBuf,
+    /// Step counter reset on each [`Database::exec`] call by the SQLite progress handler.
+    progress_ticks: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// One result row, with the values and the column names already as text.
@@ -105,15 +107,79 @@ pub struct Row {
     pub names: Vec<String>,
 }
 
+/// Maximum number of rows a single guest query may materialize in host memory.
+const MAX_RESULT_ROWS: usize = 100_000;
+/// SQLite VM instruction interval between progress handler checks.
+const PROGRESS_STEP_INTERVAL: std::ffi::c_int = 10_000;
+/// Maximum progress ticks per statement (~10M VM instructions) to prevent CPU DoS.
+const MAX_PROGRESS_TICKS: u32 = 1_000;
+
+/// PRAGMAs that guest BREW applications are allowed to run.
+const ALLOWED_PRAGMAS: &[&str] = &[
+    "integrity_check",
+    "quick_check",
+    "table_info",
+    "user_version",
+    "schema_version",
+    "page_size",
+    "page_count",
+    "encoding",
+    "foreign_keys",
+    "synchronous",
+    "journal_mode",
+    "cache_size",
+    "temp_store",
+];
+
 impl Database {
     /// Opens (or creates) the database at the host path already resolved by the VFS.
+    ///
+    /// The connection is sandboxed so guest SQL cannot escape the VFS (via `ATTACH DATABASE`,
+    /// `VACUUM INTO`, extension loading, or unsafe `PRAGMA`s) or hang the host CPU.
     pub fn open(path: &Path) -> Result<Self, String> {
-        rusqlite::Connection::open(path)
-            .map(|conn| Self {
-                conn,
-                path: path.to_path_buf(),
-            })
-            .map_err(|err| err.to_string())
+        let mut conn = rusqlite::Connection::open(path).map_err(|err| err.to_string())?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(|err| err.to_string())?;
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)
+            .map_err(|err| err.to_string())?;
+        conn.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match ctx.action {
+                AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+                AuthAction::Pragma { pragma_name, .. } => {
+                    if ALLOWED_PRAGMAS
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(pragma_name))
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Function { function_name }
+                    if function_name.eq_ignore_ascii_case("load_extension") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }))
+        .map_err(|err| err.to_string())?;
+        let progress_ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handler_ticks = std::sync::Arc::clone(&progress_ticks);
+        conn.progress_handler(
+            PROGRESS_STEP_INTERVAL,
+            Some(move || {
+                let prev = handler_ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                prev >= MAX_PROGRESS_TICKS
+            }),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            progress_ticks,
+        })
     }
 
     /// The database's host path, for the save state to reopen.
@@ -126,8 +192,10 @@ impl Database {
     /// A statement without results — a `CREATE`, an `INSERT` — returns an empty list, which is
     /// the same as what `sqlite3_exec` does when it never calls the callback.
     pub fn exec(&self, sql: &str) -> Result<Vec<Row>, String> {
+        self.progress_ticks
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let mut stmt = self.conn.prepare(sql).map_err(|err| err.to_string())?;
-        let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+        let names: Vec<String> = stmt.column_names().map(String::from).collect();
         // With no columns there is nothing to iterate: it is a command, not a query.
         if names.is_empty() {
             stmt.raw_execute().map_err(|err| err.to_string())?;
@@ -136,6 +204,11 @@ impl Database {
         let mut lines = Vec::new();
         let mut rows = stmt.raw_query();
         while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+            if lines.len() >= MAX_RESULT_ROWS {
+                return Err(format!(
+                    "query exceeded maximum result limit of {MAX_RESULT_ROWS} rows"
+                ));
+            }
             let values = (0..names.len())
                 .map(|i| {
                     row.get_ref(i).ok().and_then(|value| match value {
@@ -254,6 +327,48 @@ mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn blocks_attach_database_and_vacuum_into_sandbox_escape() {
+        let dir = crate::scratch::TempDir::new("zeebx-sql-sandbox");
+        let db = prefs(dir.path());
+        let outside = dir.join("escaped.db");
+        let outside_str = outside.to_str().unwrap().replace('\'', "''");
+
+        assert!(
+            db.exec(&format!("ATTACH DATABASE '{outside_str}' AS ext")).is_err(),
+            "ATTACH DATABASE must be denied"
+        );
+        assert!(
+            !outside.exists(),
+            "ATTACH DATABASE must not create files outside the opened DB"
+        );
+
+        assert!(
+            db.exec(&format!("VACUUM INTO '{outside_str}'")).is_err(),
+            "VACUUM INTO must be denied"
+        );
+        assert!(
+            !outside.exists(),
+            "VACUUM INTO must not write files outside the opened DB"
+        );
+    }
+
+    #[test]
+    fn blocks_unsafe_pragmas_and_runaway_recursive_queries() {
+        let dir = crate::scratch::TempDir::new("zeebx-sql-limits");
+        let db = prefs(dir.path());
+
+        assert!(
+            db.exec("PRAGMA writable_schema = ON").is_err(),
+            "unsafe PRAGMA must be denied"
+        );
+        assert!(
+            db.exec("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c")
+                .is_err(),
+            "runaway recursive CTE must be aborted"
         );
     }
 }

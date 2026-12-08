@@ -97,6 +97,25 @@ impl ResFile {
         let table_offset = u32(&data, 0x10)? as usize;
         let section_count = u32(&data, 0x14)? as usize;
 
+        // Check before reserving: a crafted header with a huge `section_count` must not
+        // trigger a multi-gigabyte allocation before we verify the table fits in `data`.
+        let table_end = section_count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|bytes| table_offset.checked_add(bytes))
+            .ok_or(ResError::Truncated)?;
+        if table_end > data.len() {
+            return Err(ResError::Truncated);
+        }
+
+        let index_end = index_count
+            .checked_mul(8)
+            .and_then(|bytes| index_offset.checked_add(bytes))
+            .ok_or(ResError::Truncated)?;
+        if index_end > data.len() {
+            return Err(ResError::Truncated);
+        }
+
         // The table holds n+1 offsets: the extra one closes the last section.
         let mut bounds = Vec::with_capacity(section_count + 1);
         for i in 0..=section_count {
@@ -194,6 +213,9 @@ impl ResFile {
     }
 }
 
+/// Maximum number of paths kept in [`ResCache`].
+const MAX_CACHED_FILES: usize = 256;
+
 /// Keeps the `.bar` files already opened, so as not to reread a thirteen-megabyte file for every
 /// resource.
 #[derive(Debug, Default)]
@@ -207,23 +229,30 @@ impl ResCache {
     /// Whatever does not open is marked as absent, and is not tried again: a game that asks for
     /// the same resource every frame cannot cause one disk read per frame.
     pub fn open(&mut self, path: &Path) -> Option<&ResFile> {
-        self.files
-            .entry(path.to_path_buf())
-            .or_insert_with(|| {
-                let bytes = std::fs::read(path).ok()?;
-                ResFile::parse(bytes).ok()
-            })
-            .as_ref()
+        if !self.files.contains_key(path) {
+            if self.files.len() >= MAX_CACHED_FILES {
+                // Evict negative-cache entries first to bound host memory usage.
+                self.files.retain(|_, v| v.is_some());
+                if self.files.len() >= MAX_CACHED_FILES {
+                    return None;
+                }
+            }
+            let parsed = std::fs::read(path).ok().and_then(|b| ResFile::parse(b).ok());
+            self.files.insert(path.to_path_buf(), parsed);
+        }
+        self.files.get(path).and_then(Option::as_ref)
     }
 }
 
 fn u16(data: &[u8], at: usize) -> Result<u16, ResError> {
-    let bytes = data.get(at..at + 2).ok_or(ResError::Truncated)?;
+    let end = at.checked_add(2).ok_or(ResError::Truncated)?;
+    let bytes = data.get(at..end).ok_or(ResError::Truncated)?;
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 fn u32(data: &[u8], at: usize) -> Result<u32, ResError> {
-    let b = data.get(at..at + 4).ok_or(ResError::Truncated)?;
+    let end = at.checked_add(4).ok_or(ResError::Truncated)?;
+    let b = data.get(at..end).ok_or(ResError::Truncated)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -378,6 +407,18 @@ mod tests {
         // not do is read outside the vector.
         if let Ok(res) = ResFile::parse(bar) {
             assert!(res.get(6, 1).is_none_or(|d| d.len() <= 5));
+        }
+    }
+
+    #[test]
+    fn rejects_absurd_section_count_without_allocating() {
+        for count in [0xffff_fffeu32, u32::MAX] {
+            let mut data = vec![0u8; 0x20];
+            data[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+            data[0x08..0x0c].copy_from_slice(&0x20u32.to_le_bytes());
+            data[0x10..0x14].copy_from_slice(&0x20u32.to_le_bytes());
+            data[0x14..0x18].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(ResFile::parse(data), Err(ResError::Truncated));
         }
     }
 }
